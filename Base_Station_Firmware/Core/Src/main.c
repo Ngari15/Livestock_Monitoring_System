@@ -41,9 +41,9 @@ UART_HandleTypeDef huart1;
 */
 #define MQTT_BROKER_HOST        "mqtt3.thingspeak.com"
 #define MQTT_BROKER_PORT        "1883"
-#define MQTT_CLIENT_ID          "KxIRBSshAQIJHzwEChYdASs"
-#define MQTT_USERNAME           "KxIRBSshAQIJHzwEChYdASs"   /* "" = no login      */
-#define MQTT_PASSWORD           "E6qBKORvwco0IZguqVWum7vQ"
+#define MQTT_CLIENT_ID          "............"
+#define MQTT_USERNAME           "............"   /* "" = no login      */
+#define MQTT_PASSWORD           "............"
 
 #define MQTT_KEEPALIVE_S        120U     /* told to the broker in CONNECT    */
 #define MQTT_PING_INTERVAL_MS   60000U   /* ping if nothing sent for this    */
@@ -51,7 +51,7 @@ UART_HandleTypeDef huart1;
 /* 1 = ThingSpeak topic + "field1=..&field2=.." payload
    0 = any other broker: JSON payload on MQTT_JSON_TOPIC */
 #define MQTT_FORMAT_THINGSPEAK  1
-#define THINGSPEAK_CHANNEL_ID   "3594168"
+#define THINGSPEAK_CHANNEL_ID   "..........."
 #define MQTT_JSON_TOPIC         "livestock/basestation/data"
 
 /* ---------------- MOBILE DATA (SIM800L) ---------------- */
