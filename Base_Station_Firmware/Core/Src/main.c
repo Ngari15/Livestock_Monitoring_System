@@ -3,7 +3,7 @@
   ******************************************************************************
   * @file           : main.c
   * @brief          : Livestock base station
-  *                   LoRa collar receiver + AHT20 + SIM800L + ThingSpeak
+  *                   LoRa collar receiver + AHT20 + SIM800L + MQTT
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -35,7 +35,29 @@ UART_HandleTypeDef huart1;
    build_flags = -Wl,-u,_printf_float
 */
 
-#define THINGSPEAK_WRITE_API_KEY ".............."
+/* ---------------- MQTT BROKER SETTINGS ----------------
+
+   ThingSpeak MQTT is plain TCP on port 1883, QoS 0 only.
+*/
+#define MQTT_BROKER_HOST        "mqtt3.thingspeak.com"
+#define MQTT_BROKER_PORT        "1883"
+#define MQTT_CLIENT_ID          "KxIRBSshAQIJHzwEChYdASs"
+#define MQTT_USERNAME           "KxIRBSshAQIJHzwEChYdASs"   /* "" = no login      */
+#define MQTT_PASSWORD           "E6qBKORvwco0IZguqVWum7vQ"
+
+#define MQTT_KEEPALIVE_S        120U     /* told to the broker in CONNECT    */
+#define MQTT_PING_INTERVAL_MS   60000U   /* ping if nothing sent for this    */
+
+/* 1 = ThingSpeak topic + "field1=..&field2=.." payload
+   0 = any other broker: JSON payload on MQTT_JSON_TOPIC */
+#define MQTT_FORMAT_THINGSPEAK  1
+#define THINGSPEAK_CHANNEL_ID   "3594168"
+#define MQTT_JSON_TOPIC         "livestock/basestation/data"
+
+/* ---------------- MOBILE DATA (SIM800L) ---------------- */
+#define GPRS_APN                "safaricom"
+#define GPRS_APN_USER           ""
+#define GPRS_APN_PASS           ""
 
 #define LORA_BUFFER_SIZE        129U
 #define ACTIVITY_BUFFER_SIZE    24U
@@ -45,10 +67,10 @@ UART_HandleTypeDef huart1;
 #define RETRY_INTERVAL_MS       15000U   /* gap after a failed upload       */
 #define STATUS_INTERVAL_MS      10000U   /* receiver status line            */
 #define COLLAR_TIMEOUT_MS       30000U   /* warn if no valid packet for this*/
-#define MAX_UPLOAD_FAILURES     3U       /* then re-open GPRS/HTTP          */
+#define MAX_UPLOAD_FAILURES     3U       /* then re-open GPRS + MQTT        */
 
 /*
-   ThingSpeak channel mapping:
+   ThingSpeak channel mapping (MQTT payload field1..field8, plus status = activity name):
 
    Field 1 = Base station temperature
    Field 2 = Base station humidity
@@ -160,7 +182,8 @@ static uint8_t GSM_WaitFor(const char *expected,
                 return 1;
             }
 
-            if (strstr(response, "ERROR") != NULL)
+            if ((strstr(response, "ERROR") != NULL) ||
+                (strstr(response, "FAIL") != NULL))
             {
                 return 0;
             }
@@ -225,66 +248,50 @@ static uint8_t GSM_SendCommand(const char *command,
 }
 
 
-/* Capture the asynchronous +HTTPACTION: line. */
-static uint8_t GSM_CaptureHttpResponse(char *response,
-                                       uint16_t response_size,
-                                       uint32_t timeout)
-{
-    uint8_t byte;
-    uint16_t index = 0;
-    uint32_t start = HAL_GetTick();
-
-    memset(response, 0, response_size);
-
-    while ((HAL_GetTick() - start) < timeout)
-    {
-        if (HAL_UART_Receive(&huart1, &byte, 1, 100) == HAL_OK)
-        {
-            if (index < (response_size - 1U))
-            {
-                response[index++] = (char)byte;
-                response[index] = '\0';
-            }
-
-            if ((strstr(response, "+HTTPACTION:") != NULL) &&
-                (byte == '\n'))
-            {
-                return 1;
-            }
-        }
-    }
-
-    return 0;
-}
-
-
+/* Open the GPRS data connection for the modem's TCP/IP stack. */
 static uint8_t GSM_InitGPRS(void)
 {
+    char cmd[96];
+
     USB_SendString("\r\n================================\r\n");
     USB_SendString("SIM800L GPRS INITIALIZATION\r\n");
     USB_SendString("================================\r\n");
 
-    /* Close any previous bearer (failure is fine) */
-    GSM_SendCommand("AT+SAPBR=0,1\r\n", "OK", 5000);
+    /* Echo off, so replies and binary MQTT data are not mixed with echo */
+    GSM_SendCommand("ATE0\r\n", "OK", 2000);
 
-    if (!GSM_SendCommand("AT+SAPBR=3,1,\"CONTYPE\",\"GPRS\"\r\n", "OK", 5000))
+    /* Drop any old TCP/GPRS context (failure is fine) */
+    GSM_SendCommand("AT+CIPSHUT\r\n", "SHUT OK", 10000);
+
+    /* Single TCP connection */
+    if (!GSM_SendCommand("AT+CIPMUX=0\r\n", "OK", 3000))
     {
         return 0;
     }
 
-    if (!GSM_SendCommand("AT+SAPBR=3,1,\"APN\",\"safaricom\"\r\n", "OK", 5000))
+    /* Attach to the GPRS service */
+    if (!GSM_SendCommand("AT+CGATT=1\r\n", "OK", 30000))
+    {
+        return 0;
+    }
+
+    snprintf(cmd, sizeof(cmd), "AT+CSTT=\"%s\",\"%s\",\"%s\"\r\n",
+             GPRS_APN, GPRS_APN_USER, GPRS_APN_PASS);
+
+    if (!GSM_SendCommand(cmd, "OK", 5000))
     {
         return 0;
     }
 
     USB_SendString("\r\nOPENING GPRS CONNECTION...\r\n");
 
-    if (!GSM_SendCommand("AT+SAPBR=1,1\r\n", "OK", 85000))
+    if (!GSM_SendCommand("AT+CIICR\r\n", "OK", 85000))
     {
         return 0;
     }
 
-    if (!GSM_SendCommand("AT+SAPBR=2,1\r\n", "OK", 5000))
+    /* Returns the IP address (no "OK"), so wait for the dots in it */
+    if (!GSM_SendCommand("AT+CIFSR\r\n", ".", 5000))
     {
         return 0;
     }
@@ -294,29 +301,315 @@ static uint8_t GSM_InitGPRS(void)
 }
 
 
-static uint8_t GSM_InitHTTP(void)
+/* =========================================================
+   MQTT 3.1.1 (packets built by hand over the modem's TCP socket)
+   =========================================================
+
+   CONNECT  0x10 ... -> broker answers CONNACK  20 02 xx rc
+   PUBLISH  0x30 ... (QoS 0, no answer from the broker)
+   PINGREQ  C0 00    -> broker answers PINGRESP D0 00
+
+   IMPORTANT: no USB printing between sending a packet and reading
+   the broker's reply - at 9600 baud the reply can arrive immediately
+   and a 20 ms USB print would make the UART overrun and lose it.
+*/
+
+static int FindBytes(const uint8_t *buf, uint16_t len,
+                     const uint8_t *pat, uint8_t plen)
 {
-    USB_SendString("\r\nINITIALIZING HTTP SERVICE...\r\n");
+    uint16_t i;
 
-    /* Terminate any old HTTP session (failure is fine) */
-    GSM_SendCommand("AT+HTTPTERM\r\n", "OK", 3000);
+    if (len < plen)
+    {
+        return -1;
+    }
 
-    if (!GSM_SendCommand("AT+HTTPINIT\r\n", "OK", 5000))
+    for (i = 0; i <= (uint16_t)(len - plen); i++)
+    {
+        if (memcmp(buf + i, pat, plen) == 0)
+        {
+            return (int)i;
+        }
+    }
+
+    return -1;
+}
+
+
+/* Wait for a binary pattern plus `extra` bytes after it (copied to out). */
+static uint8_t GSM_WaitForBytes(const uint8_t *pat, uint8_t plen, uint8_t extra,
+                                uint32_t timeout, uint8_t *out)
+{
+    uint8_t  buf[96];
+    uint16_t count = 0;
+    uint8_t  byte;
+    int      idx;
+    uint32_t start = HAL_GetTick();
+
+    while ((HAL_GetTick() - start) < timeout)
+    {
+        if (HAL_UART_Receive(&huart1, &byte, 1, 50) == HAL_OK)
+        {
+            if (count < sizeof(buf))
+            {
+                buf[count++] = byte;
+            }
+            else
+            {
+                memmove(buf, buf + 1, sizeof(buf) - 1U);
+                buf[sizeof(buf) - 1U] = byte;
+            }
+
+            idx = FindBytes(buf, count, pat, plen);
+
+            if ((idx >= 0) &&
+                (((uint16_t)idx + plen + extra) <= count))
+            {
+                memcpy(out, buf + idx, (size_t)plen + extra);
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/* Send raw bytes through the open TCP connection (AT+CIPSEND). */
+static uint8_t MQTT_SendRaw(const uint8_t *data, uint16_t len)
+{
+    char cmd[32];
+    char resp[64];
+
+    snprintf(cmd, sizeof(cmd), "AT+CIPSEND=%u\r\n", (unsigned int)len);
+
+    if (!GSM_SendCommand(cmd, ">", 5000))
     {
         return 0;
     }
 
-    if (!GSM_SendCommand("AT+HTTPPARA=\"CID\",1\r\n", "OK", 3000))
+    if (HAL_UART_Transmit(&huart1, (uint8_t *)data, len, 3000) != HAL_OK)
     {
         return 0;
     }
 
-    if (!GSM_SendCommand("AT+HTTPSSL=0\r\n", "OK", 3000))
+    /* No USB printing here - see the note above */
+    return GSM_WaitFor("SEND OK", 10000, resp, sizeof(resp));
+}
+
+
+static uint16_t Mqtt_PutString(uint8_t *p, const char *str)
+{
+    uint16_t n = (uint16_t)strlen(str);
+
+    p[0] = (uint8_t)(n >> 8);
+    p[1] = (uint8_t)(n & 0xFFU);
+    memcpy(p + 2, str, n);
+
+    return (uint16_t)(n + 2U);
+}
+
+
+static uint8_t Mqtt_PutRemainingLength(uint8_t *p, uint16_t rl)
+{
+    uint8_t n = 0;
+
+    do
+    {
+        uint8_t b = (uint8_t)(rl % 128U);
+        rl = (uint16_t)(rl / 128U);
+
+        if (rl > 0U)
+        {
+            b |= 0x80U;
+        }
+
+        p[n++] = b;
+
+    } while (rl > 0U);
+
+    return n;
+}
+
+
+static uint16_t Mqtt_BuildConnect(uint8_t *buf, uint16_t size)
+{
+    uint8_t  has_auth = (MQTT_USERNAME[0] != '\0') ? 1U : 0U;
+    uint8_t  flags = 0x02U;                      /* clean session */
+    uint16_t rl = 10U + 2U + (uint16_t)strlen(MQTT_CLIENT_ID);
+    uint16_t pos = 0;
+
+    if (has_auth)
+    {
+        flags |= 0xC0U;                          /* username + password */
+        rl = (uint16_t)(rl + 2U + strlen(MQTT_USERNAME)
+                           + 2U + strlen(MQTT_PASSWORD));
+    }
+
+    if ((uint32_t)rl + 3U > size)
     {
         return 0;
     }
 
-    USB_SendString("\r\nTHINGSPEAK HTTP READY!\r\n");
+    buf[pos++] = 0x10U;                          /* CONNECT */
+    pos = (uint16_t)(pos + Mqtt_PutRemainingLength(buf + pos, rl));
+
+    buf[pos++] = 0x00U; buf[pos++] = 0x04U;      /* protocol name "MQTT" */
+    buf[pos++] = 'M';   buf[pos++] = 'Q';
+    buf[pos++] = 'T';   buf[pos++] = 'T';
+    buf[pos++] = 0x04U;                          /* protocol level 3.1.1 */
+    buf[pos++] = flags;
+    buf[pos++] = (uint8_t)(MQTT_KEEPALIVE_S >> 8);
+    buf[pos++] = (uint8_t)(MQTT_KEEPALIVE_S & 0xFFU);
+
+    pos = (uint16_t)(pos + Mqtt_PutString(buf + pos, MQTT_CLIENT_ID));
+
+    if (has_auth)
+    {
+        pos = (uint16_t)(pos + Mqtt_PutString(buf + pos, MQTT_USERNAME));
+        pos = (uint16_t)(pos + Mqtt_PutString(buf + pos, MQTT_PASSWORD));
+    }
+
+    return pos;
+}
+
+
+static uint16_t Mqtt_BuildPublish(uint8_t *buf, uint16_t size,
+                                  const char *topic, const char *payload)
+{
+    uint16_t tl = (uint16_t)strlen(topic);
+    uint16_t pl = (uint16_t)strlen(payload);
+    uint32_t rl = 2UL + tl + pl;                 /* QoS 0: no packet ID */
+    uint16_t pos = 0;
+
+    if ((rl > 16383UL) || ((rl + 3UL) > size))
+    {
+        return 0;
+    }
+
+    buf[pos++] = 0x30U;                          /* PUBLISH, QoS 0 */
+    pos = (uint16_t)(pos + Mqtt_PutRemainingLength(buf + pos, (uint16_t)rl));
+    pos = (uint16_t)(pos + Mqtt_PutString(buf + pos, topic));
+    memcpy(buf + pos, payload, pl);
+    pos = (uint16_t)(pos + pl);
+
+    return pos;
+}
+
+
+static const char *Mqtt_ConnackText(uint8_t rc)
+{
+    switch (rc)
+    {
+        case 1:  return "unacceptable protocol version";
+        case 2:  return "client ID rejected";
+        case 3:  return "broker unavailable";
+        case 4:  return "bad username or password";
+        case 5:  return "not authorised";
+        default: return "unknown";
+    }
+}
+
+
+/* Open the TCP socket to the broker and start an MQTT session. */
+static uint8_t MQTT_Connect(void)
+{
+    static const uint8_t connack[2] = {0x20, 0x02};
+
+    uint8_t  packet[256];
+    uint8_t  ack[4];
+    uint16_t len;
+    char     msg[80];
+
+    USB_SendString("\r\nOPENING MQTT SESSION...\r\n");
+
+    /* Close any old socket (failure is fine) */
+    GSM_SendCommand("AT+CIPCLOSE\r\n", "CLOSE OK", 3000);
+
+    if (!GSM_SendCommand("AT+CIPSTART=\"TCP\",\"" MQTT_BROKER_HOST
+                         "\",\"" MQTT_BROKER_PORT "\"\r\n",
+                         "CONNECT OK", 30000))
+    {
+        USB_SendString("TCP CONNECTION TO BROKER FAILED!\r\n");
+        return 0;
+    }
+
+    len = Mqtt_BuildConnect(packet, sizeof(packet));
+
+    if (len == 0U)
+    {
+        USB_SendString("ERROR: MQTT CONNECT PACKET TOO LARGE!\r\n");
+        return 0;
+    }
+
+    if (!MQTT_SendRaw(packet, len))
+    {
+        USB_SendString("FAILED TO SEND MQTT CONNECT!\r\n");
+        return 0;
+    }
+
+    /* Read CONNACK straight away (no USB printing before this) */
+    if (!GSM_WaitForBytes(connack, 2, 2, 8000, ack))
+    {
+        USB_SendString("NO CONNACK FROM BROKER!\r\n");
+        return 0;
+    }
+
+    if (ack[3] != 0U)
+    {
+        snprintf(msg, sizeof(msg),
+                 "BROKER REFUSED CONNECTION: code %u (%s)\r\n",
+                 (unsigned int)ack[3], Mqtt_ConnackText(ack[3]));
+        USB_SendString(msg);
+        return 0;
+    }
+
+    USB_SendString("MQTT SESSION OPEN (CONNACK ACCEPTED).\r\n");
+    return 1;
+}
+
+
+/* PINGREQ / PINGRESP round trip: proves the broker is still there. */
+static uint8_t MQTT_Ping(void)
+{
+    static const uint8_t pingreq[2]  = {0xC0, 0x00};
+    static const uint8_t pingresp[2] = {0xD0, 0x00};
+    uint8_t ack[2];
+
+    if (!MQTT_SendRaw(pingreq, 2))
+    {
+        return 0;
+    }
+
+    return GSM_WaitForBytes(pingresp, 2, 0, 5000, ack);
+}
+
+
+/* QoS 0 PUBLISH, then a ping to confirm the broker is still answering. */
+static uint8_t MQTT_Publish(const char *topic, const char *payload)
+{
+    uint8_t  packet[320];
+    uint16_t len = Mqtt_BuildPublish(packet, sizeof(packet), topic, payload);
+
+    if (len == 0U)
+    {
+        USB_SendString("ERROR: MQTT PUBLISH PACKET TOO LARGE!\r\n");
+        return 0;
+    }
+
+    if (!MQTT_SendRaw(packet, len))
+    {
+        USB_SendString("MQTT PUBLISH COULD NOT BE SENT!\r\n");
+        return 0;
+    }
+
+    /* QoS 0 has no acknowledgement, so verify the session is alive */
+    if (!MQTT_Ping())
+    {
+        USB_SendString("BROKER DID NOT ANSWER THE CONNECTION CHECK!\r\n");
+        return 0;
+    }
+
     return 1;
 }
 
@@ -558,7 +851,7 @@ static uint8_t ActivityToCode(const char *activity)
 
 
 /* =========================================================
-   THINGSPEAK UPLOAD
+   MQTT PAYLOAD BUILDING
    ========================================================= */
 
 static int AppendF(char *buf, size_t size, size_t *len, const char *fmt, ...)
@@ -585,218 +878,97 @@ static int AppendF(char *buf, size_t size, size_t *len, const char *fmt, ...)
 }
 
 
-/* ThingSpeak returns the new entry ID; 0 means the update was rejected. */
-static long ParseEntryId(const char *resp)
-{
-    const char *p = strstr(resp, "+HTTPREAD:");
-
-    if (p == NULL) { return -1; }
-
-    p = strchr(p, '\n');
-    if (p == NULL) { return -1; }
-
-    p++;
-
-    while ((*p == '\r') || (*p == '\n') || (*p == ' '))
-    {
-        p++;
-    }
-
-    if ((*p < '0') || (*p > '9')) { return -1; }
-
-    return strtol(p, NULL, 10);
-}
-
-
 /*
-   Uses HTTP POST (form-encoded body) instead of a GET with a long URL.
-   The SIM800L limits the length of the HTTPPARA "URL" value, and a URL
-   carrying all 8 fields is longer than a base-station-only one.
+   Builds the topic and payload from the latest collar packet and the
+   base station reading, then publishes them.
 
-   collar    : NULL to leave out the collar fields
-   have_base : 1 to include base station fields 1-2
+   have_base : 1 to include the base station temperature and humidity
 */
-static uint8_t ThingSpeak_Upload(const CollarData_t *collar,
-                                 uint8_t have_base,
-                                 float base_temperature,
-                                 float base_humidity)
+static uint8_t MQTT_PublishData(const CollarData_t *collar,
+                                uint8_t have_base,
+                                float base_temperature,
+                                float base_humidity)
 {
-    char body[260];
-    char cmd[40];
-    char response[128];
-    char read_response[200];
-
+    char   topic[64];
+    char   payload[260];
     size_t len = 0;
-    int http_method = 0;
-    int http_status = 0;
-    int response_length = 0;
-    long entry_id;
-    char *http_action;
-    char status_msg[48];
+    const char *body = payload;
 
-    /* ---- Build POST body ---- */
+#if (MQTT_FORMAT_THINGSPEAK == 1)
 
-    if (!AppendF(body, sizeof(body), &len,
-                 "api_key=%s", THINGSPEAK_WRITE_API_KEY))
+    /* Payload: field1=..&field2=..&...&status=<activity> */
+
+    snprintf(topic, sizeof(topic), "channels/%s/publish", THINGSPEAK_CHANNEL_ID);
+
+    if (have_base &&
+        !AppendF(payload, sizeof(payload), &len,
+                 "&field1=%.2f&field2=%.2f", base_temperature, base_humidity))
     {
-        goto body_error;
+        goto too_long;
     }
 
-    if (have_base)
+    if (!AppendF(payload, sizeof(payload), &len,
+                 "&field3=%.2f&field4=%u&field5=%.2f&field6=%lu"
+                 "&field7=%.2f&field8=%u&status=%s",
+                 collar->temperature,
+                 (unsigned int)ActivityToCode(collar->activity),
+                 collar->confidence,
+                 (unsigned long)collar->samples,
+                 collar->battery_voltage,
+                 (unsigned int)collar->battery_percentage,
+                 collar->activity))
     {
-        if (!AppendF(body, sizeof(body), &len,
-                     "&field1=%.2f&field2=%.2f",
-                     base_temperature, base_humidity))
-        {
-            goto body_error;
-        }
+        goto too_long;
     }
 
-    if (collar != NULL)
+    body = payload + 1;                          /* skip the leading '&' */
+
+#else
+
+    /* Payload: JSON object on MQTT_JSON_TOPIC */
+
+    snprintf(topic, sizeof(topic), "%s", MQTT_JSON_TOPIC);
+
+    if (!AppendF(payload, sizeof(payload), &len, "{"))
     {
-        if (collar->has_temperature &&
-            !AppendF(body, sizeof(body), &len,
-                     "&field3=%.2f", collar->temperature))
-        {
-            goto body_error;
-        }
-
-        if (!AppendF(body, sizeof(body), &len,
-                     "&field4=%u&field5=%.2f",
-                     (unsigned int)ActivityToCode(collar->activity),
-                     collar->confidence))
-        {
-            goto body_error;
-        }
-
-        if (collar->has_samples &&
-            !AppendF(body, sizeof(body), &len,
-                     "&field6=%lu", (unsigned long)collar->samples))
-        {
-            goto body_error;
-        }
-
-        if (collar->has_battery_voltage &&
-            !AppendF(body, sizeof(body), &len,
-                     "&field7=%.2f", collar->battery_voltage))
-        {
-            goto body_error;
-        }
-
-        if (collar->has_battery_percentage &&
-            !AppendF(body, sizeof(body), &len,
-                     "&field8=%u", (unsigned int)collar->battery_percentage))
-        {
-            goto body_error;
-        }
+        goto too_long;
     }
 
-    /* ---- Send ---- */
-
-    USB_SendString("\r\nUPLOADING DATA TO THINGSPEAK (POST)...\r\n");
-
-    if (!GSM_SendCommand("AT+HTTPPARA=\"URL\","
-                         "\"http://api.thingspeak.com/update\"\r\n",
-                         "OK", 5000))
+    if (have_base &&
+        !AppendF(payload, sizeof(payload), &len,
+                 "\"base_temp\":%.2f,\"base_hum\":%.2f,",
+                 base_temperature, base_humidity))
     {
-        USB_SendString("URL CONFIGURATION FAILED!\r\n");
-        return 0;
+        goto too_long;
     }
 
-    if (!GSM_SendCommand("AT+HTTPPARA=\"CONTENT\","
-                         "\"application/x-www-form-urlencoded\"\r\n",
-                         "OK", 5000))
+    if (!AppendF(payload, sizeof(payload), &len,
+                 "\"collar_temp\":%.2f,\"activity\":\"%s\",\"activity_code\":%u,"
+                 "\"confidence\":%.2f,\"samples\":%lu,"
+                 "\"battery_v\":%.2f,\"battery_pct\":%u}",
+                 collar->temperature,
+                 collar->activity,
+                 (unsigned int)ActivityToCode(collar->activity),
+                 collar->confidence,
+                 (unsigned long)collar->samples,
+                 collar->battery_voltage,
+                 (unsigned int)collar->battery_percentage))
     {
-        USB_SendString("CONTENT-TYPE CONFIGURATION FAILED!\r\n");
-        return 0;
+        goto too_long;
     }
 
-    snprintf(cmd, sizeof(cmd), "AT+HTTPDATA=%u,10000\r\n", (unsigned int)len);
+#endif
 
-    if (!GSM_SendCommand(cmd, "DOWNLOAD", 5000))
-    {
-        USB_SendString("HTTPDATA COMMAND FAILED!\r\n");
-        return 0;
-    }
-
-    /* Modem is waiting for exactly len bytes */
-
-    if (HAL_UART_Transmit(&huart1, (uint8_t *)body, (uint16_t)len, 3000) != HAL_OK)
-    {
-        USB_SendString("POST BODY TRANSMISSION FAILED!\r\n");
-        return 0;
-    }
-
-    if (!GSM_WaitFor("OK", 12000, response, sizeof(response)))
-    {
-        USB_SendString("POST BODY NOT ACCEPTED BY MODEM!\r\n");
-        USB_SendString(response);
-        return 0;
-    }
-
-    USB_SendString("\r\nPOST BODY:\r\n");
+    USB_SendString("\r\nPUBLISHING TO MQTT BROKER...\r\nTopic: ");
+    USB_SendString(topic);
+    USB_SendString("\r\nPayload: ");
     USB_SendString(body);
     USB_SendString("\r\n");
 
-    if (!GSM_SendCommand("AT+HTTPACTION=1\r\n", "OK", 5000))
-    {
-        USB_SendString("HTTPACTION COMMAND FAILED!\r\n");
-        return 0;
-    }
+    return MQTT_Publish(topic, body);
 
-    USB_SendString("\r\nWAITING FOR THINGSPEAK RESPONSE...\r\n");
-
-    if (!GSM_CaptureHttpResponse(response, sizeof(response), 65000))
-    {
-        USB_SendString("HTTP RESPONSE TIMEOUT!\r\n");
-        return 0;
-    }
-
-    USB_SendString("\r\nHTTP RESULT:\r\n");
-    USB_SendString(response);
-
-    http_action = strstr(response, "+HTTPACTION:");
-
-    if ((http_action == NULL) ||
-        (sscanf(http_action, "+HTTPACTION: %d,%d,%d",
-                &http_method, &http_status, &response_length) != 3))
-    {
-        USB_SendString("INVALID HTTPACTION RESPONSE!\r\n");
-        return 0;
-    }
-
-    if ((http_method != 1) || (http_status != 200))
-    {
-        snprintf(status_msg, sizeof(status_msg),
-                 "THINGSPEAK HTTP STATUS: %d (expected 200)\r\n",
-                 http_status);
-        USB_SendString(status_msg);
-        return 0;
-    }
-
-    /* Read the entry ID that ThingSpeak returns */
-
-    if (!GSM_SendCommandEx("AT+HTTPREAD\r\n", "OK", 10000,
-                           read_response, sizeof(read_response)))
-    {
-        USB_SendString("HTTPREAD FAILED!\r\n");
-        return 0;
-    }
-
-    entry_id = ParseEntryId(read_response);
-
-    if (entry_id == 0)
-    {
-        USB_SendString("THINGSPEAK REJECTED THE UPDATE (entry ID 0).\r\n"
-                       "Check the API key and the 15 s rate limit.\r\n");
-        return 0;
-    }
-
-    USB_SendString("\r\nTHINGSPEAK UPDATE COMPLETE!\r\n");
-    return 1;
-
-body_error:
-    USB_SendString("ERROR: POST BODY BUFFER TOO SMALL!\r\n");
+too_long:
+    USB_SendString("ERROR: MQTT PAYLOAD BUFFER TOO SMALL!\r\n");
     return 0;
 }
 
@@ -833,7 +1005,7 @@ int main(void)
     uint8_t ever_received = 0;
 
     uint8_t gprs_ready = 0;
-    uint8_t http_ready = 0;
+    uint8_t mqtt_ready = 0;
     uint8_t upload_failures = 0;
     uint8_t last_upload_failed = 0;
 
@@ -853,6 +1025,7 @@ int main(void)
     uint32_t last_upload_tick;
     uint32_t last_status_tick;
     uint32_t last_valid_packet_tick = 0;
+    uint32_t last_mqtt_activity = 0;
 
     char debug_message[260];
 
@@ -862,7 +1035,7 @@ int main(void)
 
     USB_SendString("\r\n================================\r\n");
     USB_SendString("LIVESTOCK BASE STATION\r\n");
-    USB_SendString("LoRa + AHT20 + SIM800L + THINGSPEAK\r\n");
+    USB_SendString("LoRa + AHT20 + SIM800L + MQTT\r\n");
     USB_SendString("================================\r\n");
 
     /* ---------------- LoRa ---------------- */
@@ -920,7 +1093,12 @@ int main(void)
 
     if (gprs_ready)
     {
-        http_ready = GSM_InitHTTP();
+        mqtt_ready = MQTT_Connect();
+
+        if (mqtt_ready)
+        {
+            last_mqtt_activity = HAL_GetTick();
+        }
     }
     else
     {
@@ -1109,7 +1287,7 @@ int main(void)
 
             snprintf(debug_message, sizeof(debug_message),
                      "RX: ok=%lu parse_fail=%lu crc_err=%lu other=%lu | "
-                     "UPLOAD: ok=%lu fail=%lu | pending=%u\r\n",
+                     "MQTT: ok=%lu fail=%lu | pending=%u\r\n",
                      (unsigned long)rx_ok,
                      (unsigned long)rx_parse_fail,
                      (unsigned long)rx_crc,
@@ -1122,10 +1300,34 @@ int main(void)
         }
 
         /* =================================================
-           THINGSPEAK UPLOAD
+           MQTT KEEP-ALIVE
+
+           If nothing has been sent for a while, ping the broker so it
+           does not drop the session. A failed ping marks the session
+           as closed so it is reopened before the next publish.
+           ================================================= */
+
+        if ((mqtt_ready == 1U) &&
+            ((HAL_GetTick() - last_mqtt_activity) >= MQTT_PING_INTERVAL_MS))
+        {
+            if (MQTT_Ping())
+            {
+                last_mqtt_activity = HAL_GetTick();
+                USB_SendString("\r\nMQTT KEEP-ALIVE OK.\r\n");
+            }
+            else
+            {
+                mqtt_ready = 0U;
+                USB_SendString("\r\nMQTT KEEP-ALIVE FAILED - "
+                               "SESSION WILL BE REOPENED.\r\n");
+            }
+        }
+
+        /* =================================================
+           MQTT PUBLISH
 
            Only runs when a VALID, PARSED collar packet is waiting.
-           On failure the packet is kept and the upload is retried
+           On failure the packet is kept and the publish is retried
            every RETRY_INTERVAL_MS until it succeeds (or a newer
            valid packet replaces it).
            ================================================= */
@@ -1139,62 +1341,72 @@ int main(void)
             {
                 last_upload_tick = HAL_GetTick();
 
-                /* Re-open the connection if it is down */
-                if (http_ready == 0U)
+                /* Bring the connection up if needed: GPRS first, then MQTT */
+                if (gprs_ready == 0U)
                 {
                     gprs_ready = GSM_InitGPRS();
+                    mqtt_ready = 0U;
+                }
 
-                    if (gprs_ready)
+                if ((gprs_ready == 1U) && (mqtt_ready == 0U))
+                {
+                    mqtt_ready = MQTT_Connect();
+
+                    if (mqtt_ready)
                     {
-                        http_ready = GSM_InitHTTP();
+                        last_mqtt_activity = HAL_GetTick();
                     }
                 }
 
-                if (http_ready == 1U)
+                if (mqtt_ready == 1U)
                 {
                     if (have_sensor_data == 0U)
                     {
                         USB_SendString("\r\nNOTE: NO AHT20 READING YET - "
-                                       "UPLOADING COLLAR DATA ONLY.\r\n");
+                                       "PUBLISHING COLLAR DATA ONLY.\r\n");
                     }
 
-                    if (ThingSpeak_Upload(&collar,
-                                          have_sensor_data,
-                                          env.Temperature,
-                                          env.Humidity))
+                    if (MQTT_PublishData(&collar,
+                                         have_sensor_data,
+                                         env.Temperature,
+                                         env.Humidity))
                     {
                         up_ok++;
                         new_lora_data = 0U;
                         upload_failures = 0U;
                         last_upload_failed = 0U;
+                        last_mqtt_activity = HAL_GetTick();
 
-                        USB_SendString("\r\nUPLOAD SUCCESSFUL!\r\n");
+                        USB_SendString("\r\nMQTT PUBLISH SUCCESSFUL!\r\n");
                     }
                     else
                     {
                         up_fail++;
                         upload_failures++;
                         last_upload_failed = 1U;
+                        mqtt_ready = 0U;         /* reopen the session */
 
-                        USB_SendString("\r\nUPLOAD FAILED - COLLAR DATA KEPT, "
+                        USB_SendString("\r\nMQTT PUBLISH FAILED - COLLAR DATA KEPT, "
                                        "WILL RETRY IN 15 s.\r\n");
-
-                        if (upload_failures >= MAX_UPLOAD_FAILURES)
-                        {
-                            USB_SendString("TOO MANY FAILURES - "
-                                           "REINITIALIZING GPRS.\r\n");
-                            http_ready = 0U;
-                            upload_failures = 0U;
-                        }
                     }
                 }
                 else
                 {
                     up_fail++;
+                    upload_failures++;
                     last_upload_failed = 1U;
 
-                    USB_SendString("\r\nUPLOAD SKIPPED: NO GPRS/HTTP CONNECTION. "
+                    USB_SendString("\r\nPUBLISH SKIPPED: NO GPRS/MQTT CONNECTION. "
                                    "COLLAR DATA KEPT, WILL RETRY IN 15 s.\r\n");
+                }
+
+                if (upload_failures >= MAX_UPLOAD_FAILURES)
+                {
+                    USB_SendString("TOO MANY FAILURES - "
+                                   "REINITIALIZING GPRS AND MQTT.\r\n");
+                    gprs_ready = 0U;
+                    mqtt_ready = 0U;
+                    upload_failures = 0U;
                 }
             }
         }
